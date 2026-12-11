@@ -10,7 +10,8 @@ const { PNG } = require('pngjs');
 const root = path.resolve(__dirname, '..');
 const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'pcblg-regions-'));
 const baseline = path.join(temp, 'baseline.html');
-fs.writeFileSync(baseline, execFileSync('git', ['show', 'HEAD:PCB_lightgraph_portable.html'], { cwd: root }));
+const baselineCommit = '80a2d1fe78131c08fc423b09cefbab2be0c21ed1';
+fs.writeFileSync(baseline, execFileSync('git', ['show', `${baselineCommit}:PCB_lightgraph_portable.html`], { cwd: root }));
 const failures = [];
 let passed = 0;
 
@@ -64,16 +65,89 @@ async function test(name, run) {
     });
     await source(page); await source(old);
 
-    await test('unchanged baseline in gray/color, including edge styles and transparent source pixels', async () => {
-      for (const mode of ['gray', 'color']) for (const edge of mode === 'gray' ? ['none'] : ['none', 'stroke', 'enhance', 'metal', 'covered-metal']) {
-        for (const p of [page, old]) await p.evaluate(({ mode, edge }) => {
-          setProcessingMode(mode, false); masterState.edge = edge !== 'none';
-          el('#radioEdgeStroke').checked = edge !== 'enhance'; el('#radioEdgeEnhance').checked = edge === 'enhance';
-          el('#chkUseMetal').checked = edge.includes('metal'); el('#chkExposeMetal').checked = edge !== 'covered-metal';
-          updateProcess();
-        }, { mode, edge });
-        assert.deepEqual(await layers(page), await layers(old), mode + '/' + edge);
+    await test('view switches resize visible canvases immediately and preserve the gray four-cell layout', async () => {
+      for (const width of [1000, 1440]) {
+        await page.setViewportSize({ width, height: 1000 });
+        const results = await page.evaluate(() => {
+          const results = [];
+          for (const mode of ['gray', 'color', 'gray']) {
+            setProcessingMode(mode, true);
+            const layers = state.layers;
+            for (const view of ['split', 'quad', 'overlay']) {
+              // A newly visible canvas must not show a stretched bitmap from the preceding view.
+              const nextCanvas = el(view === 'split' ? '#canvasBottom' : view === 'quad' ? '#canvasQuadPrimary' : '#canvasComposite');
+              nextCanvas.width = nextCanvas.height = 1;
+              setViewMode(view);
+              const visible = [...document.querySelectorAll('#compositeWrap canvas, #colLayers canvas, #quadGrid canvas')]
+                .filter(canvas => canvas.clientWidth && canvas.clientHeight);
+              results.push({
+                mode, view,
+                visibleCount: visible.length,
+                mismatched: visible.filter(canvas => canvas.width !== canvas.parentElement.clientWidth ||
+                  canvas.height !== canvas.parentElement.clientHeight || canvas.width <= 1 || canvas.height <= 1).map(canvas => canvas.id),
+                bottomVisible: el('#canvasBottom').clientWidth > 0,
+                bottomOutput: Boolean(state.layers.Bottom_Mask),
+                bottomExportHidden: el('#exportBottomOption').hidden,
+                layersUnchanged: layers === state.layers
+              });
+            }
+          }
+          return results;
+        });
+        for (const { mode, view, ...result } of results) {
+          assert.deepEqual(result, {
+            visibleCount: { split: 5, quad: 4, overlay: 1 }[view], mismatched: [],
+            bottomVisible: view === 'split', bottomOutput: mode === 'color',
+            bottomExportHidden: mode === 'gray', layersUnchanged: true
+          }, `${width}px ${mode}/${view}`);
+        }
       }
+    });
+
+    await test('unchanged baseline in gray/color, including edge styles and transparent source pixels', async () => {
+      const lightComparison = { finish: 'osp', mask: 'blue', edge: 'covered-metal', bare: 'similarity' };
+      const cases = [
+        { mode: 'gray' },
+        { finish: 'enig', mask: 'blue' },
+        { finish: 'enig', mask: 'white', edge: 'stroke' },
+        { finish: 'hasl', mask: 'green', bare: 'gray' },
+        { finish: 'hasl', mask: 'white', edge: 'enhance', bare: 'similarity' },
+        { finish: 'osp', mask: 'red', edge: 'metal', bare: 'gray' },
+        lightComparison,
+        { ...lightComparison, light: true }
+      ];
+      const render = ({ mode = 'color', finish = 'enig', mask = 'blue', edge = 'none', bare, light = false }) => {
+        setProcessingMode(mode, false); el('#selectFinish').value = finish; el('#selectMask').value = mask;
+        masterState.bare = Boolean(bare); el('#radioBareGray').checked = bare !== 'similarity';
+        el('#radioBareColor').checked = bare === 'similarity';
+        masterState.edge = edge !== 'none';
+        el('#radioEdgeStroke').checked = edge !== 'enhance'; el('#radioEdgeEnhance').checked = edge === 'enhance';
+        el('#chkUseMetal').checked = edge.includes('metal'); el('#chkExposeMetal').checked = edge !== 'covered-metal';
+        masterState.light = state.light.showOverlay = light;
+        state.light.strips = light ? [{ start: { x: 11, y: 17 }, end: { x: 82, y: 44 },
+          color: { r: 255, g: 90, b: 25 }, radius: 23 }] : [];
+        updateProcess();
+        return Array.from(state.composite.data);
+      };
+      let unlit;
+      for (const settings of cases) {
+        const label = JSON.stringify(settings);
+        const composite = await page.evaluate(render, settings), oldComposite = await old.evaluate(render, settings);
+        const production = await layers(page), oldProduction = await layers(old);
+        assert.deepEqual(composite, oldComposite, label + ' composite');
+        assert.deepEqual(production, oldProduction, label + ' production');
+        if (settings === lightComparison) unlit = { composite, production };
+        if (settings.light) {
+          assert.notDeepEqual(composite, unlit.composite, 'the light overlay must change the composite');
+          assert.deepEqual(production, unlit.production, 'the light overlay must preserve every production pixel');
+        }
+      }
+      for (const p of [page, old]) await p.evaluate(() => {
+        el('#selectFinish').value = 'enig'; el('#selectMask').value = 'blue';
+        masterState.bare = masterState.light = state.light.showOverlay = false;
+        el('#radioBareGray').checked = true; el('#radioBareColor').checked = false;
+        state.light.strips = [];
+      });
     });
 
     await page.evaluate(() => {
@@ -232,6 +306,40 @@ async function test(name, run) {
       await download.saveAs(target); const png = PNG.sync.read(fs.readFileSync(target));
       assert.equal(png.width, 96); assert.equal(png.height, 64); assert.deepEqual(Array.from(png.data), expected);
     });
+    await test('EDA import protection affects only corner markers in grayscale and color PNGs', async () => {
+      for (const [width, height] of [[4, 5], [5, 4], [9, 7]]) {
+        const result = await page.evaluate(async ({ width, height }) => {
+          const layer = new ImageData(width, height);
+          for (let pixel = 0; pixel < width * height; pixel++) {
+            if (pixel % 3 === 0) continue;
+            const value = (pixel * 71) % 256;
+            layer.data.set([value, value, value, 255], pixel * 4);
+          }
+          const original = Array.from(layer.data), exports = [];
+          for (const mono of [false, true]) for (const protect of [false, true]) {
+            const blob = await layerToPngBlob(layer, mono, protect);
+            exports.push({ mono, protect, bytes: Array.from(new Uint8Array(await blob.arrayBuffer())) });
+          }
+          return { original, exports, after: Array.from(layer.data) };
+        }, { width, height });
+        assert.deepEqual(result.after, result.original);
+        for (const { mono, protect, bytes } of result.exports) {
+          const decoded = PNG.sync.read(Buffer.from(bytes));
+          assert.deepEqual([decoded.width, decoded.height], [width, height]);
+          for (let y = 0; y < height; y++) for (let x = 0; x < width; x++) {
+            const offset = (y * width + x) * 4, original = result.original.slice(offset, offset + 4);
+            const cornerDistance = Math.min(x, width - 1 - x) + Math.min(y, height - 1 - y);
+            let expected = original;
+            if (mono || (protect && cornerDistance <= 1)) {
+              const value = (protect && cornerDistance <= 1 ? cornerDistance === 0 : original[0] >= 128) ? 255 : 0;
+              expected = [value, value, value, 255];
+            }
+            assert.deepEqual(Array.from(decoded.data.subarray(offset, offset + 4)), expected,
+              `${width}×${height} (${x},${y}) mono=${mono} protect=${protect}`);
+          }
+        }
+      }
+    });
     await test('copy/rename labels and delete confirmation cancel/confirm/undo', async () => {
       for (const [id, text] of Object.entries({ regionRename: '重命名此选区', regionClear: '重置局部调整', regionCopy: '复制局部调整至' })) {
         assert.equal(await page.locator('#' + id).innerText(), text);
@@ -287,14 +395,44 @@ async function test(name, run) {
           try { validateRegions(d, state.origin); return false; } catch (_) { return true; } });
       }), true);
     });
-    await test('old/native and legacy JSON projects load without regions', async () => {
-      await page.evaluate(async () => {
-        const args = buildNativeProjectArgs(); delete args.portable.regions; args.portable.schemaVersion = 4;
-        applyImportedProject({ image: { origin: state.origin, canvas: state.originCanvas }, controls: args.portable.controls });
-        await importLegacyProjectFile(new File([JSON.stringify({ controls: gatherControls(), image: state.originCanvas.toDataURL(),
-          experimental: projectExperimentalSettings(), ledStrips: state.light.strips })], 'legacy.pcblg.json'));
+    await test('valid imported adjacent spans share an owner without absorbing neighboring pixels', async () => {
+      const owners = await page.evaluate(() => {
+        const { width, height } = state.origin;
+        const adjacent = { width, height,
+          items: [{ id: 5, name: 'Adjacent', offsets: { gray: {}, color: {} }, spans: [[0, 1, 2], [0, 2, 3]] }] };
+        const items = validateRegions(adjacent, state.origin), saved = regionState.items;
+        try {
+          regionState.items = items; touchRegionMasks();
+          return Array.from(regionOwners(width, height).subarray(0, 4));
+        } finally { regionState.items = saved; touchRegionMasks(); }
       });
-      assert.equal(await page.evaluate(() => regionState.items.length), 0);
+      assert.deepEqual(owners, [0, 5, 5, 0]);
+    });
+    await test('old/native and legacy JSON projects load without regions', async () => {
+      const restored = await page.evaluate(async () => {
+        const args = buildNativeProjectArgs(); delete args.portable.regions; args.portable.schemaVersion = 4;
+        const source = new Uint8Array(await (await canvasPngBlob(state.originCanvas)).arrayBuffer());
+        async function importArchive(project) {
+          const zip = await createProjectZip([{ name: 'source.png', data: source },
+            { name: 'args.json', data: new TextEncoder().encode(JSON.stringify(project)) }]);
+          await importNativeProjectFile(new File([zip], 'old.pcblg'));
+          return regionState.items.length;
+        }
+        const portableRegions = await importArchive(args);
+        const desktopRegions = await importArchive({
+          schemaVersion: 1, imageFileName: 'source.png', controls: { silkThresh: 37, ledRadius: 45 },
+          ledStrips: [{ startX: 2, startY: 3, endX: 7, endY: 11, radius: 33, r: 200, g: 100, b: 20, a: 255 }]
+        });
+        const desktop = { mode: state.processingMode, silk: sliderVal('#sliderSilk'), radius: state.light.radius,
+          strips: state.light.strips, regions: desktopRegions };
+        await importLegacyProjectFile(new File([JSON.stringify({ controls: { processingMode: 'gray', gray: { silkThreshold: 203 } },
+          image: state.originCanvas.toDataURL() })], 'legacy.pcblg.json'));
+        return { portableRegions, desktop, legacy: { mode: state.processingMode, silk: state.gray.silkThreshold, regions: regionState.items.length } };
+      });
+      assert.deepEqual(restored, { portableRegions: 0,
+        desktop: { mode: 'color', silk: 37, radius: 45, regions: 0,
+          strips: [{ start: { x: 2, y: 3 }, end: { x: 7, y: 11 }, radius: 33, color: { r: 200, g: 100, b: 20 } }] },
+        legacy: { mode: 'gray', silk: 203, regions: 0 } });
     });
     await test('lower bound preserves negative offset; fractional sliders retain their original step', async () => {
       await page.evaluate(() => {
@@ -511,6 +649,55 @@ async function test(name, run) {
       await source(page, 32, 32);
       assert.equal(await page.evaluate(() => regionState.ownerCache), null);
     });
+    await test('queued stale refinements cannot publish or replace current full-resolution export layers', async () => {
+      const schedules = [
+        ['stale', 'export', 'current'],
+        ['stale', 'current', 'export'],
+        ['export', 'stale', 'current'],
+        ['export', 'current', 'stale'],
+        ['current', 'stale', 'export'],
+        ['current', 'export', 'stale']
+      ];
+      for (const schedule of schedules) {
+        await source(page, 640, 480);
+        const result = await page.evaluate(schedule => {
+          setProcessingMode('gray', true);
+          state.gray.blurRadius = state.gray.thickRadius = 0;
+          const queued = new Map(), originalQueue = prcQueueNextRefinement;
+          prcQueueNextRefinement = generation => queued.set(generation, () => prcRequestNextRefinement(generation));
+          try {
+            const size = { w: state.origin.width, h: state.origin.height };
+            state.gray.silkThreshold = 30;
+            prcSliderValueChanged(size);
+            const interactive = state.previewLayers.Top_Silk.width < size.w;
+            prcSliderReleased(size);
+            const stale = queued.get(prc.generation);
+            state.gray.silkThreshold = 220;
+            prcSliderReleased(size);
+            const current = queued.get(prc.generation);
+            const reference = processGrayLayers(state.origin, state.gray).silk.data;
+            let staleIgnored = false, exportCurrent = false;
+            for (const action of schedule) {
+              if (action === 'stale') {
+                const before = [state.layers, state.previewLayers, state.composite, state.fullResGeneration];
+                stale();
+                const after = [state.layers, state.previewLayers, state.composite, state.fullResGeneration];
+                staleIgnored = before.every((value, index) => value === after[index]);
+              } else if (action === 'current') {
+                current();
+              } else {
+                getExportSettings();
+                const silk = state.layers.Top_Silk;
+                exportCurrent = state.fullResGeneration === prc.generation && silk.width === size.w && silk.height === size.h &&
+                  silk.data.every((value, index) => value === reference[index]);
+              }
+            }
+            return { interactive, staleIgnored, exportCurrent };
+          } finally { prcQueueNextRefinement = originalQueue; }
+        }, schedule);
+        assert.deepEqual(result, { interactive: true, staleIgnored: true, exportCurrent: true }, schedule.join(' → '));
+      }
+    });
     async function reverseFixture(tool = 'rect', operation = 'add') {
       await source(page, 256, 192);
       await page.evaluate(({ tool, operation }) => {
@@ -616,7 +803,13 @@ async function test(name, run) {
     await test('interval commits match a pixel oracle without mutating cached ownership', async () => {
       await source(page, 48, 32);
       const result = await page.evaluate(() => {
-        let seed = 7231; const random = n => ((seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0) % n);
+        let seed = 7231;
+        const random = limit => {
+          seed ^= seed << 13;
+          seed ^= seed >>> 17;
+          seed ^= seed << 5;
+          return (seed >>> 0) % limit;
+        };
         function spansOf(owners, id) {
           const spans = [];
           for (let y = 0; y < 32; y++) {
@@ -633,8 +826,8 @@ async function test(name, run) {
           regionState.items = [1, 2, 3].map(id => ({ id, name: String(id), offsets: { gray: {}, color: {} }, spans: spansOf(pixels, id) }));
           regionState.selected = 1 + random(3); regionState.nextId = 4; touchRegionMasks();
           const operation = ['new', 'add', 'subtract'][trial % 3], target = operation === 'new' ? 4 : regionState.selected;
-          const selection = [];
-          for (let y = 0; y < 32; y++) if (random(3) === 0) { const x = random(48); selection.push([y, x, x + 1 + random(48 - x)]); }
+          const selectionPixels = Uint8Array.from({ length: pixels.length }, () => Number(random(3) !== 0));
+          const selection = spansOf(selectionPixels, 1);
           const expected = pixels.slice(); let changed = false;
           for (const [y, start, end] of selection) for (let x = start; x < end; x++) {
             const i = y * 48 + x;
@@ -648,6 +841,88 @@ async function test(name, run) {
         return null;
       });
       assert.equal(result, null);
+    });
+    await test('all 3×2 region transitions agree with exclusive per-pixel ownership', async () => {
+      const width = 3, height = 2;
+      await source(page, width, height);
+      const result = await page.evaluate(({ width, height }) => {
+        const pixelCount = width * height;
+        const samePixels = (first, second) => first.every((owner, pixel) => owner === second[pixel]);
+        function spansFor(pixels, target) {
+          const spans = [];
+          for (let y = 0; y < height; y++) {
+            let start = 0;
+            while (start < width) {
+              if (pixels[y * width + start] !== target) { start++; continue; }
+              let end = start + 1;
+              while (end < width && pixels[y * width + end] === target) end++;
+              spans.push([y, start, end]);
+              start = end;
+            }
+          }
+          return spans;
+        }
+        const selections = Array.from({ length: 2 ** pixelCount }, (_, mask) => {
+          const pixels = Array.from({ length: pixelCount }, (_, pixel) => (mask >> pixel) & 1);
+          return { pixels, spans: spansFor(pixels, 1) };
+        });
+        let checked = 0;
+        for (let stateCode = 0; stateCode < 3 ** pixelCount; stateCode++) {
+          const before = Array.from({ length: pixelCount }, (_, pixel) => Math.floor(stateCode / 3 ** pixel) % 3);
+          const ids = [1, 2].filter(id => before.includes(id));
+          regionState.items = ids.map(id => ({
+            id, name: String(id), spans: spansFor(before, id), offsets: { gray: {}, color: {} }
+          }));
+          regionState.nextId = 3;
+          touchRegionMasks();
+          const owners = regionOwners(width, height) || new Uint32Array(pixelCount);
+          const operations = [{ operation: 'new', target: 3 }];
+          for (const id of ids) operations.push({ operation: 'add', target: id }, { operation: 'subtract', target: id });
+          for (const { operation, target } of operations) {
+            regionState.selected = operation === 'new' ? 0 : target;
+            for (const [mask, selection] of selections.entries()) {
+              const expected = before.map((owner, pixel) => {
+                if (!selection.pixels[pixel]) return owner;
+                if (operation === 'subtract') return owner === target ? 0 : owner;
+                return owner || target;
+              });
+              const iterator = buildRegionChange(selection.spans, operation);
+              let step = iterator.next();
+              while (!step.done) step = iterator.next();
+              const change = step.value, differs = !samePixels(expected, before);
+              const counterexample = { stateCode, mask, operation, target, before, expected };
+              if (!samePixels(owners, before)) return { ...counterexample, failed: 'preparation modified live ownership' };
+              if (!differs) {
+                if (change !== null) return { ...counterexample, failed: 'no-op yielded a change' };
+              } else {
+                if (!change || change.target !== target || change.operation !== operation)
+                  return { ...counterexample, failed: 'unexpected transaction' };
+                const actual = before.map(owner => owner === target ? 0 : owner);
+                let previousY = -1, previousEnd = 0;
+                for (const [y, start, end] of change.spans) {
+                  if (!Number.isInteger(y) || !Number.isInteger(start) || !Number.isInteger(end) ||
+                    y < 0 || y >= height || start < 0 || start >= end || end > width ||
+                    y < previousY || (y === previousY && start <= previousEnd))
+                    return { ...counterexample, failed: 'invalid or non-canonical span', spans: change.spans };
+                  for (let x = start; x < end; x++) {
+                    const pixel = y * width + x;
+                    if (actual[pixel] !== 0) return { ...counterexample, pixel, failed: 'overlapping ownership' };
+                    actual[pixel] = target;
+                  }
+                  previousY = y;
+                  previousEnd = end;
+                }
+                if (!samePixels(actual, expected)) return { ...counterexample, actual, failed: 'pixel model mismatch' };
+              }
+              checked++;
+            }
+          }
+        }
+        return { checked };
+      }, { width, height });
+      // Each ownership assignment admits new, plus add/subtract for each present region.
+      const pixels = width * height, states = 3 ** pixels;
+      assert.deepEqual(result, { checked: 2 ** pixels * (states + 4 * (states - 2 ** pixels)) });
     });
     await test('incremental highlights match the full reference across long, crossing and shrinking gestures', async () => {
       for (const p of [page, old]) await source(p, 256, 192);

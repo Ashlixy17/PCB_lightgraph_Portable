@@ -298,6 +298,87 @@ async function bounds(page, selector) {
       }).map(node => node.id)), []);
       await page.screenshot({ path: path.join(artifacts, 'aligned-mode-switch.png') });
     });
+    await test('changing and restoring the custom OSP color reclassifies the same source immediately', async () => {
+      const colors = ['#f0aa93', '#20cf20', '#3340ff'];
+      await page.evaluate(colors => {
+        resetRegions();
+        const canvas = document.createElement('canvas');
+        canvas.width = colors.length;
+        canvas.height = 1;
+        const ctx = canvas.getContext('2d');
+        const source = ctx.createImageData(canvas.width, canvas.height);
+        for (const [pixel, color] of colors.entries()) {
+          const channels = color.slice(1).match(/../g).map(value => parseInt(value, 16));
+          source.data.set([...channels, 255], pixel * 4);
+        }
+        ctx.putImageData(source, 0, 0);
+        replaceProjectOrigin(source, canvas);
+        setProcessingMode('color', false);
+        el('#selectFinish').value = 'osp';
+        el('#selectMask').value = 'blue';
+        setSlider('#sliderSilk', 254);
+        setSlider('#sliderCopper', 254);
+        masterState.bare = masterState.edge = masterState.light = false;
+        updateProcess();
+        window.ospTestSource = source;
+      }, colors);
+      for (const index of [0, 1, 2, 0]) {
+        await page.evaluate(() => openColorDialog());
+        await page.locator('#col_osp').fill(colors[index]);
+        await page.locator('#dlgColorOk').click();
+        assert.deepEqual(await page.evaluate(() => ({
+          sameSource: state.origin === window.ospTestSource,
+          copper: Array.from(state.layers.Top_Copper.data).filter((_, index) => index % 4 === 0)
+        })), { sameSource: true, copper: colors.map((_, pixel) => pixel === index ? 0 : 255) });
+      }
+    });
+    await test('all PNGs in a batch use the project and settings present when export starts', async () => {
+      await fixture(page);
+      const result = await page.evaluate(async () => {
+        setProcessingMode('color', true);
+        el('#selectFinish').value = 'enig';
+        exportCompatibility.edaImportProtection = true;
+        state.light.strips = [{ start: { x: 18, y: 20 }, end: { x: 90, y: 80 }, radius: 12, color: { r: 230, g: 50, b: 30 } }];
+        updateProcess();
+        const expected = [];
+        for (const [key, layer] of Object.entries(state.layers))
+          expected.push([key + '_ENIG_Inverted.png', await layerToPngBlob(layer, true, true)]);
+        expected.push(['LED_Placement_Reference.png', await ledReferenceToPngBlob(state.origin.width, state.origin.height, state.light.strips)]);
+
+        const files = [], originalDownload = downloadBlob;
+        downloadBlob = (blob, filename) => {
+          files.push([filename, blob]);
+          if (files.length !== 1) return;
+          exportCompatibility.edaImportProtection = false;
+          el('#selectFinish').value = 'osp';
+          state.light.strips.length = 0;
+          resetRegions();
+          setProcessingMode('gray', false);
+          const replacement = document.createElement('canvas');
+          replacement.width = 24;
+          replacement.height = 16;
+          replaceProjectOrigin(new ImageData(24, 16), replacement);
+        };
+        try { await exportLayers(); }
+        finally { downloadBlob = originalDownload; }
+
+        const pixels = async blob => {
+          const image = await createImageBitmap(blob), canvas = document.createElement('canvas');
+          canvas.width = image.width;
+          canvas.height = image.height;
+          const ctx = canvas.getContext('2d');
+          ctx.drawImage(image, 0, 0);
+          image.close();
+          const data = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
+          const digest = await crypto.subtle.digest('SHA-256', data);
+          return [canvas.width, canvas.height, Array.from(new Uint8Array(digest))];
+        };
+        const fingerprint = entries => Promise.all(entries.map(async ([filename, blob]) => [filename, await pixels(blob)]));
+        return { actual: await fingerprint(files), expected: await fingerprint(expected), replacementWidth: state.origin.width };
+      });
+      assert.equal(result.replacementWidth, 24);
+      assert.deepEqual(result.actual, result.expected);
+    });
     assert.deepEqual(errors, [], 'runtime errors');
     console.log(JSON.stringify({ passed, failures, artifacts }));
   } finally { await browser.close(); }

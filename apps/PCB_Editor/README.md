@@ -13,6 +13,8 @@ npm.cmd test --prefix apps/PCB_Editor
 
 浏览器测试默认使用本机安装的 Microsoft Edge。测试覆盖界面交互、图层像素、选区与魔棒、工程包兼容、撤销重做以及接近图像上限的操作。
 
+构建后可运行 `npm.cmd run benchmark --prefix apps/PCB_Editor -- --quick` 快速比较当前单文件与固定基线 `80a2d1f`。省略 `--quick` 会测试三种图像尺寸，报告首次耗时、重复运行的 P50/P95、长任务和 Windows 渲染进程工作集峰值，并对比图层、PNG 和选区数据。可用 `npm.cmd run benchmark --silent --prefix apps/PCB_Editor -- --json` 输出 JSON。使用 `--cases=gray-flat-kernel` 可单独测量纯色图的灰度加粗核心。历史回归和形式化验证范围见 [回归与不变量](INVARIANTS.md)。
+
 - `src/app.ts`：编辑器逻辑、图像算法和运行状态。
 - `src/types.d.ts`：图像、选区、工程包等数据结构。
 - `src/elements.d.ts`：固定页面与动态弹窗的 DOM 节点类型；新增节点时同步维护对应条目。

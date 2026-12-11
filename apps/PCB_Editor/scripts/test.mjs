@@ -3,10 +3,10 @@ import path from 'node:path';
 
 const appRoot = path.resolve(import.meta.dirname, '..');
 const workspace = path.resolve(appRoot, '../..');
-const suites = ['ui', 'regions', 'wand'];
+const suites = ['ui', 'regions', 'wand', 'gray'];
 const requested = process.argv.slice(2);
 const selected = requested.length ? requested : suites;
-if (selected.some(name => !suites.includes(name))) throw new Error('测试名称只能是 ui、regions 或 wand');
+if (selected.some(name => !suites.includes(name))) throw new Error('测试名称只能是 ' + suites.join('、'));
 for (const name of selected) {
   const code = await new Promise((resolve, reject) => {
     const child = spawn(process.execPath, [path.join(workspace, 'tests', `${name}.browser.test.cjs`)], {

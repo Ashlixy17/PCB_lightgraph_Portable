@@ -1187,11 +1187,11 @@ function lighter(col, factor) {
         nv = Math.round(v + (255 - v) * (factor - 100) / 100);
     return hsvToRgb(h, s, clamp(nv, 0, 255));
 }
-function colorSimilarityPercent(a, b) {
-    const dr = a.r - b.r, dg = a.g - b.g, db = a.b - b.b;
+const MAX_RGB_DISTANCE = Math.sqrt(3 * 255 * 255);
+function colorSimilarityPercent(r, g, b, reference) {
+    const dr = r - reference.r, dg = g - reference.g, db = b - reference.b;
     const dist = Math.sqrt(dr * dr + dg * dg + db * db);
-    const maxDist = Math.sqrt(3 * 255 * 255);
-    const sim = (1 - dist / maxDist) * 100;
+    const sim = (1 - dist / MAX_RGB_DISTANCE) * 100;
     return clamp(Math.round(sim), 0, 100);
 }
 /* ---------------- 自定义色值（持久化） ---------------- */
@@ -1226,22 +1226,11 @@ function getMetalRenderColor(finishType) {
         return custom.osp;
     return custom.enig;
 }
-function getBareColor() { return custom.bare; }
-function isMetal(r, g, b, finishType, goldThresh, satThresh, valThresh) {
-    if (satThresh === undefined)
-        satThresh = 50;
-    if (valThresh === undefined)
-        valThresh = 70;
+function isMetal(r, g, b, hasl, threshold) {
     const { h, s, v } = rgbToHsv(r, g, b);
-    if (finishType === 'hasl') {
-        const isSilver = (s < 40 || (h > 160 && h < 260));
-        return isSilver && (v > goldThresh);
-    }
-    if (finishType === 'osp') {
-        const ospHue = rgbToHsv(custom.osp.r, custom.osp.g, custom.osp.b).h;
-        return (Math.abs(h - ospHue) < 25 && s > satThresh && v > valThresh);
-    }
-    return (Math.abs(h - goldThresh) < 25 && s > satThresh && v > valThresh);
+    if (hasl)
+        return (s < 40 || (h > 160 && h < 260)) && v > threshold;
+    return Math.abs(h - threshold) < 25 && s > 50 && v > 70;
 }
 /* ---------------- 高斯模糊（可分离核，3..7 奇数） ---------------- */
 function clampOddKernelSize(k) {
@@ -1320,37 +1309,33 @@ function applyGaussianBlur(src, kernelSize, sigma) {
 }
 /* ---------------- 图像分层核心 ---------------- */
 class ImageProcessor {
-    constructor() { this.cachedSource = null; this.cachedParams = null; this.cached = null; }
-    paramsKey(src, p, context) {
-        return [src, p.finishType, p.maskColorName, p.isWhiteMask, p.goldThresh, p.silkThresh,
-            p.transThresh, p.copperDepth, p.enableBare, p.bareGrayMode, p.bareGrayMin, p.bareGrayMax, p.bareSim, context ? regionState.revision : 0].join('|');
+    constructor() {
+        this.cache = null;
     }
+    reset() { this.cache = null; }
     processImage(src, p, mutable, context) {
-        if (!src)
-            return { copper: null, mask: null, silk: null, bottom: null, composite: null };
-        const key = this.paramsKey(src, p, context);
-        const makeOut = (base) => ({
-            copper: mutable ? cloneImg(base.copper) : base.copper,
-            mask: mutable ? cloneImg(base.mask) : base.mask,
-            silk: mutable ? cloneImg(base.silk) : base.silk,
-            bottom: mutable ? cloneImg(base.bottom) : base.bottom,
-            composite: mutable ? cloneImg(base.composite) : base.composite
-        });
-        if (this.cachedSource === src && this.cachedParams === key) {
-            return makeOut(this.cached);
-        }
-        const base = this.buildBaseLayers(src, p, context);
-        this.cachedSource = src;
-        this.cachedParams = key;
-        this.cached = base;
-        return makeOut(base);
+        const maskColor = getSolderMaskColor(p.maskColorName), metalColor = getMetalRenderColor(p.finishType), bareColor = custom.bare;
+        const colors = [maskColor, metalColor, bareColor].flatMap(({ r, g, b }) => [r, g, b]);
+        const key = [p.finishType, p.maskColorName, p.isWhiteMask, p.goldThresh, p.silkThresh,
+            p.transThresh, p.copperDepth, p.enableBare, p.bareGrayMode, p.bareGrayMin, p.bareGrayMax, p.bareSim,
+            context ? regionState.revision : 0, ...colors].join('|');
+        if (!this.cache || this.cache.source !== src || this.cache.key !== key)
+            this.cache = { source: src, key, layers: this.buildBaseLayers(src, p, context, maskColor, metalColor, bareColor) };
+        const base = this.cache.layers;
+        if (!mutable)
+            return base;
+        return { ...base, copper: cloneImg(base.copper), mask: cloneImg(base.mask),
+            silk: cloneImg(base.silk), composite: cloneImg(base.composite) };
     }
-    buildBaseLayers(src, p, context) {
+    buildBaseLayers(src, p, context, maskColor, metalColor, bareColor) {
         const w = src.width, h = src.height;
-        const maskColor = getSolderMaskColor(p.maskColorName);
         const silkColor = getSilkColor(p.maskColorName);
-        const metalColor = getMetalRenderColor(p.finishType);
-        const bareColor = getBareColor();
+        const substrate = { r: 40, g: 35, b: 25 };
+        const masked = blendColor(substrate, maskColor, p.isWhiteMask ? 250 : 205);
+        const tinted = p.isWhiteMask ? blendColor(maskColor, { r: 200, g: 200, b: 210 }, 60) : lighter(maskColor, 135);
+        const maskedCopper = blendColor(substrate, tinted, p.isWhiteMask ? 250 : 170);
+        const hasl = p.finishType === 'hasl';
+        const ospHue = p.finishType === 'osp' ? rgbToHsv(metalColor.r, metalColor.g, metalColor.b).h : null;
         const prepared = new Map();
         const sets = context ? context.params : new Map([[0, p]]);
         for (const [id, params] of sets)
@@ -1360,140 +1345,49 @@ class ImageProcessor {
                 simThresh: clamp(params.bareSim, 0, 100), effCopper: clamp(params.copperDepth, 0, 254) });
         const copper = makeImg(w, h), mask = makeImg(w, h), silk = makeImg(w, h), bottom = makeImg(w, h), comp = makeImg(w, h);
         const sd = src.data, cd = copper.data, md = mask.data, sid = silk.data, bd = bottom.data, pd = comp.data;
-        for (let y = 0; y < h; y++) {
-            const row = y * w;
-            for (let x = 0; x < w; x++) {
-                const i = (row + x) * 4;
-                const local = prepared.get(context?.owners[row + x] || 0);
-                const { grayMinPct, grayMaxPct, simThresh, effCopper } = local;
-                const r = sd[i], g = sd[i + 1], b = sd[i + 2];
-                const gray = qGrayRgb(r, g, b);
-                const grayPct = Math.round(gray * 100 / 255);
-                const isMetalPx = isMetal(r, g, b, p.finishType, local.goldThresh);
-                const silkPx = !isMetalPx && (p.isWhiteMask ? (gray < (255 - local.silkThresh)) : (gray > local.silkThresh));
-                let copperUnderMask = !isMetalPx && !silkPx && (p.isWhiteMask ? (gray < effCopper) : (gray > effCopper));
-                let barePx = false;
-                if (local.enableBare && !isMetalPx) {
-                    if (local.bareGrayMode)
-                        barePx = (grayPct >= grayMinPct && grayPct <= grayMaxPct);
-                    else
-                        barePx = colorSimilarityPercent({ r, g, b }, bareColor) >= simThresh;
+        const global = prepared.get(0), owners = context?.owners;
+        for (let px = 0, i = 0; i < sd.length; px++, i += 4) {
+            const owner = owners?.[px];
+            const local = owner ? prepared.get(owner) : global;
+            const { grayMinPct, grayMaxPct, simThresh, effCopper } = local;
+            const r = sd[i], g = sd[i + 1], b = sd[i + 2];
+            const gray = qGrayRgb(r, g, b);
+            const metal = isMetal(r, g, b, hasl, ospHue ?? local.goldThresh);
+            const silkPx = !metal && (p.isWhiteMask ? gray < 255 - local.silkThresh : gray > local.silkThresh);
+            let bare = false;
+            if (local.enableBare && !metal) {
+                if (local.bareGrayMode) {
+                    const grayPct = Math.round(gray * 100 / 255);
+                    bare = grayPct >= grayMinPct && grayPct <= grayMaxPct;
                 }
-                if (barePx)
-                    copperUnderMask = false;
-                const maskOpen = isMetalPx || (silkPx && !p.isWhiteMask) || barePx;
-                cd[i] = cd[i + 1] = cd[i + 2] = (isMetalPx || copperUnderMask) ? 255 : 0;
-                cd[i + 3] = 255;
-                md[i] = md[i + 1] = md[i + 2] = maskOpen ? 255 : 0;
-                md[i + 3] = 255;
-                sid[i] = sid[i + 1] = sid[i + 2] = (silkPx && !barePx) ? 255 : 0;
-                sid[i + 3] = 255;
-                // 安装版语义：白色是开窗透光区，后续生产图会统一反色导出。
-                bd[i] = bd[i + 1] = bd[i + 2] = gray > local.transThresh ? 255 : 0;
-                bd[i + 3] = 255;
-                let pr = { r: 40, g: 35, b: 25 };
-                if (isMetalPx)
-                    pr = metalColor;
-                else if (barePx)
-                    pr = bareColor;
                 else {
-                    if (!maskOpen) {
-                        if (p.isWhiteMask) {
-                            const applied = copperUnderMask ? blendColor(maskColor, { r: 200, g: 200, b: 210 }, 60) : maskColor;
-                            pr = blendColor(pr, applied, 250);
-                        }
-                        else {
-                            const applied = copperUnderMask ? lighter(maskColor, 135) : maskColor;
-                            pr = blendColor(pr, applied, copperUnderMask ? 170 : 205);
-                        }
-                    }
-                    if (silkPx)
-                        pr = silkColor;
+                    bare = colorSimilarityPercent(r, g, b, bareColor) >= simThresh;
                 }
-                pd[i] = pr.r;
-                pd[i + 1] = pr.g;
-                pd[i + 2] = pr.b;
-                pd[i + 3] = 255;
             }
+            const copperUnderMask = !metal && !silkPx && !bare && (p.isWhiteMask ? gray < effCopper : gray > effCopper);
+            const maskOpen = metal || (silkPx && !p.isWhiteMask) || bare;
+            // 直接写入生产层像素，铜和开窗均为黑色。
+            cd[i] = cd[i + 1] = cd[i + 2] = (metal || copperUnderMask) ? 0 : 255;
+            md[i] = md[i + 1] = md[i + 2] = maskOpen ? 0 : 255;
+            sid[i] = sid[i + 1] = sid[i + 2] = (silkPx && !bare) ? 0 : 255;
+            bd[i] = bd[i + 1] = bd[i + 2] = gray > local.transThresh ? 0 : 255;
+            cd[i + 3] = md[i + 3] = sid[i + 3] = bd[i + 3] = 255;
+            let previewColor = copperUnderMask ? maskedCopper : masked;
+            if (metal)
+                previewColor = metalColor;
+            else if (bare)
+                previewColor = bareColor;
+            else if (silkPx)
+                previewColor = silkColor;
+            pd[i] = previewColor.r;
+            pd[i + 1] = previewColor.g;
+            pd[i + 2] = previewColor.b;
+            pd[i + 3] = 255;
         }
         return { copper, mask, silk, bottom, composite: comp };
     }
 }
-/* ---------------- 边缘处理（拉普拉斯 / Canny / DP） ---------------- */
-function perpendicularDistance(a, b, p) {
-    const dx = b.x - a.x, dy = b.y - a.y;
-    const num = Math.abs(dy * p.x - dx * p.y + b.x * a.y - b.y * a.x);
-    const den = Math.sqrt(dx * dx + dy * dy);
-    return den === 0 ? 0 : num / den;
-}
-function extractConnectedComponents(mask) {
-    const comps = [];
-    const w = mask.w, h = mask.h, d = mask.data;
-    if (!w || !h)
-        return comps;
-    const visited = new Uint8Array(w * h);
-    const dx = [1, 1, 0, -1, -1, -1, 0, 1], dy = [0, 1, 1, 1, 0, -1, -1, -1];
-    for (let y = 1; y < h - 1; y++) {
-        for (let x = 1; x < w - 1; x++) {
-            const id = y * w + x;
-            if (!d[id] || visited[id])
-                continue;
-            const stack = [id];
-            visited[id] = 1;
-            const comp = [];
-            while (stack.length) {
-                const p = stack.pop();
-                const px = p % w, py = Math.floor(p / w);
-                comp.push({ x: px, y: py });
-                for (let k = 0; k < 8; k++) {
-                    const nx = px + dx[k], ny = py + dy[k];
-                    if (nx <= 0 || nx >= w - 1 || ny <= 0 || ny >= h - 1)
-                        continue;
-                    const nid = ny * w + nx;
-                    if (!visited[nid] && d[nid]) {
-                        visited[nid] = 1;
-                        stack.push(nid);
-                    }
-                }
-            }
-            if (comp.length >= 2)
-                comps.push(comp);
-        }
-    }
-    return comps;
-}
-function douglasPeuckerSimplify(pts, eps) {
-    const n = pts.length;
-    if (n < 3)
-        return pts.slice();
-    if (eps <= 0)
-        eps = 1e-3;
-    const keep = new Array(n).fill(false);
-    keep[0] = true;
-    keep[n - 1] = true;
-    const stack = [[0, n - 1]];
-    while (stack.length) {
-        const s = stack.pop(), s0 = s[0], s1 = s[1];
-        let idxMax = s0, distMax = 0;
-        for (let i = s0 + 1; i < s1; i++) {
-            const d = perpendicularDistance(pts[s0], pts[s1], pts[i]);
-            if (d > distMax) {
-                distMax = d;
-                idxMax = i;
-            }
-        }
-        if (distMax > eps) {
-            keep[idxMax] = true;
-            stack.push([idxMax, s1]);
-            stack.push([s0, idxMax]);
-        }
-    }
-    const out = [];
-    for (let i = 0; i < n; i++)
-        if (keep[i])
-            out.push(pts[i]);
-    return out;
-}
+/* ---------------- 边缘处理（拉普拉斯 / Canny） ---------------- */
 class EdgeSharpener {
     constructor() { this.reset(); }
     reset() {
@@ -1509,11 +1403,7 @@ class EdgeSharpener {
         this.h = 0;
         this.gray = null;
         this.edgeStrength = null;
-        this.integral = null;
-        this.sobelMag = null;
-        this.sobelDir = null;
         this.cannyNms = null;
-        this.cannyReady = false;
     }
     acquireWorkingImage(src, enablePreFilter, kernelSize, sigma) {
         const changed = this.workSource !== src || this.workW !== src.width || this.workH !== src.height
@@ -1531,61 +1421,49 @@ class EdgeSharpener {
         return this.workImage;
     }
     buildCacheIfNeeded(src) {
-        if (!src)
-            return;
-        if (this.cacheKey === src && this.w === src.width && this.h === src.height)
+        if (this.cacheKey === src)
             return;
         this.cacheKey = src;
         this.w = src.width;
         this.h = src.height;
-        const w = this.w, h = this.h, d = src.data;
-        this.gray = new Int32Array(w * h);
-        this.edgeStrength = new Int32Array(w * h);
-        this.integral = new Float64Array((w + 1) * (h + 1));
-        this.sobelMag = null;
-        this.sobelDir = null;
+        const d = src.data, gray = new Uint8Array(this.w * this.h);
+        this.gray = gray;
+        this.edgeStrength = null;
         this.cannyNms = null;
-        this.cannyReady = false;
-        for (let y = 0; y < h; y++)
-            for (let x = 0; x < w; x++) {
-                const i = (y * w + x) * 4;
-                this.gray[y * w + x] = qGrayRgb(d[i], d[i + 1], d[i + 2]);
-            }
+        for (let px = 0, i = 0; px < gray.length; px++, i += 4)
+            gray[px] = qGrayRgb(d[i], d[i + 1], d[i + 2]);
+    }
+    laplacianStrength() {
+        if (this.edgeStrength)
+            return this.edgeStrength;
+        const w = this.w, h = this.h, gray = this.gray;
+        // 亮度为 0～255，四邻域拉普拉斯绝对值最大为 1020。
+        const strength = new Uint16Array(w * h);
         for (let y = 1; y < h - 1; y++)
             for (let x = 1; x < w - 1; x++) {
-                const c = this.gray[y * w + x];
-                this.edgeStrength[y * w + x] = Math.abs(4 * c - this.gray[y * w + x - 1] - this.gray[y * w + x + 1]
-                    - this.gray[(y - 1) * w + x] - this.gray[(y + 1) * w + x]);
+                const px = y * w + x;
+                strength[px] = Math.abs(4 * gray[px] - gray[px - 1] - gray[px + 1] - gray[px - w] - gray[px + w]);
             }
-        const iw = w + 1;
-        for (let j = 0; j <= h; j++)
-            for (let i = 0; i <= w; i++) {
-                if (i === 0 || j === 0)
-                    this.integral[j * iw + i] = 0;
-                else
-                    this.integral[j * iw + i] = this.integral[(j - 1) * iw + i] + this.integral[j * iw + i - 1]
-                        - this.integral[(j - 1) * iw + i - 1] + this.gray[(j - 1) * w + (i - 1)];
-            }
+        this.edgeStrength = strength;
+        return strength;
     }
-    buildCannyCacheIfNeeded() {
-        if (this.w <= 2 || this.h <= 2)
-            return;
-        if (this.cannyReady)
-            return;
-        const w = this.w, h = this.h;
-        this.sobelMag = new Int32Array(w * h);
-        this.sobelDir = new Uint8Array(w * h);
-        this.cannyNms = new Int32Array(w * h);
+    cannyStrength() {
+        if (this.cannyNms)
+            return this.cannyNms;
+        const w = this.w, h = this.h, gray = this.gray;
+        // Sobel 每个分量的绝对值至多为 1020，16 位足以保存梯度幅值。
+        const magnitudes = new Uint16Array(w * h), directions = new Uint8Array(w * h);
+        const suppressed = new Uint16Array(w * h);
         const RAD2DEG = 57.29577951308232;
         for (let y = 1; y < h - 1; y++)
             for (let x = 1; x < w - 1; x++) {
                 const idx = y * w + x;
-                const a = this.gray[(y - 1) * w + x - 1], b = this.gray[(y - 1) * w + x], c = this.gray[(y - 1) * w + x + 1];
-                const d = this.gray[y * w + x - 1], f = this.gray[y * w + x + 1];
-                const g = this.gray[(y + 1) * w + x - 1], hv = this.gray[(y + 1) * w + x], ii = this.gray[(y + 1) * w + x + 1];
+                const a = gray[idx - w - 1], b = gray[idx - w], c = gray[idx - w + 1];
+                const d = gray[idx - 1], f = gray[idx + 1];
+                const g = gray[idx + w - 1], hv = gray[idx + w], ii = gray[idx + w + 1];
                 const gx = -a + c - 2 * d + 2 * f - g + ii;
                 const gy = a + 2 * b + c - g - 2 * hv - ii;
-                this.sobelMag[idx] = Math.floor(Math.sqrt(gx * gx + gy * gy));
+                magnitudes[idx] = Math.floor(Math.sqrt(gx * gx + gy * gy));
                 let angle = Math.atan2(gy, gx) * RAD2DEG;
                 if (angle < 0)
                     angle += 180;
@@ -1598,65 +1476,33 @@ class EdgeSharpener {
                     dir = 90;
                 else
                     dir = 135;
-                this.sobelDir[idx] = dir;
+                directions[idx] = dir;
             }
         for (let y = 1; y < h - 1; y++)
             for (let x = 1; x < w - 1; x++) {
-                const idx = y * w + x, mag = this.sobelMag[idx];
-                let m1 = 0, m2 = 0;
-                switch (this.sobelDir[idx]) {
-                    case 0:
-                        m1 = this.sobelMag[idx - 1];
-                        m2 = this.sobelMag[idx + 1];
-                        break;
-                    case 45:
-                        m1 = this.sobelMag[(y - 1) * w + x + 1];
-                        m2 = this.sobelMag[(y + 1) * w + x - 1];
-                        break;
-                    case 90:
-                        m1 = this.sobelMag[(y - 1) * w + x];
-                        m2 = this.sobelMag[(y + 1) * w + x];
-                        break;
-                    default:
-                        m1 = this.sobelMag[(y - 1) * w + x - 1];
-                        m2 = this.sobelMag[(y + 1) * w + x + 1];
-                        break;
-                }
-                this.cannyNms[idx] = (mag >= m1 && mag >= m2) ? mag : 0;
+                const idx = y * w + x, mag = magnitudes[idx];
+                const dir = directions[idx];
+                const offset = dir === 0 ? 1 : dir === 45 ? w - 1 : dir === 90 ? w : w + 1;
+                if (mag >= magnitudes[idx - offset] && mag >= magnitudes[idx + offset])
+                    suppressed[idx] = mag;
             }
-        this.cannyReady = true;
-    }
-    averageGrayInBox(x0, y0, x1, y1) {
-        if (this.w <= 0 || this.h <= 0)
-            return 128;
-        x0 = Math.max(0, Math.min(x0, this.w - 1));
-        x1 = Math.max(0, Math.min(x1, this.w - 1));
-        y0 = Math.max(0, Math.min(y0, this.h - 1));
-        y1 = Math.max(0, Math.min(y1, this.h - 1));
-        if (x1 < x0 || y1 < y0)
-            return 128;
-        const w = this.w, iw = w + 1;
-        const A = this.integral[y0 * iw + x0], B = this.integral[y0 * iw + x1 + 1];
-        const C = this.integral[(y1 + 1) * iw + x0], D = this.integral[(y1 + 1) * iw + x1 + 1];
-        const sum = D + A - B - C;
-        const cnt = (x1 - x0 + 1) * (y1 - y0 + 1);
-        if (cnt === 0)
-            return 128;
-        return Math.floor(sum / cnt);
+        this.cannyNms = suppressed;
+        return suppressed;
     }
     buildLaplacianMask(min, max) {
         const w = this.w, h = this.h, data = new Uint8Array(w * h);
+        const strength = this.laplacianStrength();
         for (let y = 1; y < h - 1; y++)
             for (let x = 1; x < w - 1; x++) {
-                const ev = this.edgeStrength[y * w + x];
+                const ev = strength[y * w + x];
                 if (ev > min && ev < max)
                     data[y * w + x] = 255;
             }
         return { w, h, data };
     }
     buildCannyMask(min, max) {
-        this.buildCannyCacheIfNeeded();
         const w = this.w, h = this.h;
+        const strength = this.cannyStrength();
         let low = clamp(min, 0, 4096), high = clamp(max, 0, 4096);
         if (low > high) {
             const t = low;
@@ -1664,20 +1510,17 @@ class EdgeSharpener {
             high = t;
         }
         const data = new Uint8Array(w * h);
-        const visited = new Uint8Array(w * h);
         const stack = [];
         for (let y = 1; y < h - 1; y++)
             for (let x = 1; x < w - 1; x++) {
                 const idx = y * w + x;
-                if (visited[idx] || this.cannyNms[idx] < high)
+                if (data[idx] || strength[idx] < high)
                     continue;
-                stack.length = 0;
                 stack.push(idx);
-                visited[idx] = 1;
+                data[idx] = 255;
                 while (stack.length) {
                     const p = stack.pop();
                     const px = p % w, py = Math.floor(p / w);
-                    data[p] = 255;
                     for (let dy = -1; dy <= 1; dy++)
                         for (let dx = -1; dx <= 1; dx++) {
                             if (dx === 0 && dy === 0)
@@ -1686,10 +1529,8 @@ class EdgeSharpener {
                             if (nx <= 0 || nx >= w - 1 || ny <= 0 || ny >= h - 1)
                                 continue;
                             const nidx = ny * w + nx;
-                            if (visited[nidx])
-                                continue;
-                            if (this.cannyNms[nidx] >= low) {
-                                visited[nidx] = 1;
+                            if (!data[nidx] && strength[nidx] >= low) {
+                                data[nidx] = 255;
                                 stack.push(nidx);
                             }
                         }
@@ -1702,24 +1543,6 @@ class EdgeSharpener {
         this.buildCacheIfNeeded(working);
         return (mode === 'canny') ? this.buildCannyMask(min, max) : this.buildLaplacianMask(min, max);
     }
-}
-/* ---------------- 生产层生成 / 导出 ---------------- */
-function invertImg(img) {
-    const out = makeImg(img.width, img.height);
-    const d = img.data, o = out.data;
-    for (let i = 0; i < d.length; i += 4) {
-        o[i] = 255 - d[i];
-        o[i + 1] = 255 - d[i + 1];
-        o[i + 2] = 255 - d[i + 2];
-        o[i + 3] = d[i + 3];
-    }
-    return out;
-}
-function generateLayers(copper, mask, silk, bottom) {
-    return {
-        Top_Copper: invertImg(copper), Top_Mask: invertImg(mask), Top_Silk: invertImg(silk),
-        Bottom_Mask: invertImg(bottom)
-    };
 }
 /* ---------------- 纯灰度三分分层（Processerv_2 语义） ---------------- */
 const MASK_COLOR_IDS = ['blue', 'black', 'red', 'green', 'white', 'yellow', 'purple'];
@@ -1771,16 +1594,111 @@ function grayLumas(src, radius) {
     }
     return grayLumaCache.blurred;
 }
+function grayDiskHasMixedLayers(lumas, w, h, area, radius, t1, t2) {
+    const left = Math.max(0, area.x - radius), right = Math.min(w, area.endX + radius);
+    const top = Math.max(0, area.y - radius), bottom = Math.min(h, area.endY + radius);
+    const first = lumas[top * w + left];
+    const lower = first < t1 ? -Infinity : first < t2 ? t1 : Math.max(t1, t2);
+    const upper = first < t1 ? t1 : first < t2 ? t2 : Infinity;
+    for (let y = top; y < bottom; y++) {
+        const row = y * w;
+        for (let x = left; x < right; x++)
+            if (lumas[row + x] < lower || lumas[row + x] >= upper)
+                return true;
+    }
+    return false;
+}
+function grayRegionNeedsThresholdScan(lumas, w, area, radius, t1, owners, ownerId) {
+    // A direct disk walk is cheaper when few owned centers need any thickening.
+    const centerLimit = (area.endX - area.x) * (area.endY - area.y) * 3 / (radius * radius);
+    let centers = 0;
+    for (let y = area.y; y < area.endY; y++) {
+        const row = y * w;
+        for (let x = area.x; x < area.endX; x++)
+            if (owners[row + x] === ownerId && lumas[row + x] >= t1 && ++centers > centerLimit)
+                return true;
+    }
+    return false;
+}
+function markGrayDiskThreshold(lumas, w, h, area, halfWidths, threshold, layer, layers) {
+    if (!(threshold > 0))
+        return;
+    const radius = halfWidths.length - 1, far = radius + 1;
+    const left = Math.max(0, area.x - radius), right = Math.min(w, area.endX + radius);
+    const readWidth = right - left, width = area.endX - area.x;
+    const blockRows = 128;
+    const distanceBelow = new Uint8Array(readWidth * Math.min(h, blockRows + 2 * radius));
+    const distanceAbove = new Uint8Array(readWidth);
+    const reaches = new Int32Array(width);
+    for (let top = area.y; top < area.endY; top += blockRows) {
+        const bottom = Math.min(area.endY, top + blockRows);
+        const readTop = Math.max(0, top - radius), readBottom = Math.min(h, bottom + radius);
+        // The halo preserves the disk across block, image, and regional write boundaries.
+        distanceAbove.fill(far);
+        for (let y = readBottom - 1; y >= readTop; y--) {
+            const input = y * w + left, scratch = (y - readTop) * readWidth;
+            for (let x = 0; x < readWidth; x++) {
+                const distance = lumas[input + x] < threshold ? 0 : Math.min(far, distanceAbove[x] + 1);
+                distanceAbove[x] = distance;
+                distanceBelow[scratch + x] = distance;
+            }
+        }
+        distanceAbove.fill(far);
+        for (let y = readTop; y < bottom; y++) {
+            const input = y * w + left, scratch = (y - readTop) * readWidth;
+            reaches.fill(0);
+            for (let x = 0; x < readWidth; x++) {
+                const above = lumas[input + x] < threshold ? 0 : Math.min(far, distanceAbove[x] + 1);
+                distanceAbove[x] = above;
+                const distance = Math.min(above, distanceBelow[scratch + x]);
+                if (distance > radius)
+                    continue;
+                // The nearest qualifying pixel in the column gives the widest disk slice.
+                const center = left + x - area.x, extent = halfWidths[distance];
+                const start = Math.max(0, center - extent), end = center + extent + 1;
+                if (start < width && end > reaches[start])
+                    reaches[start] = end;
+            }
+            if (y < top)
+                continue;
+            const output = (y - area.y) * width;
+            let end = 0;
+            for (let x = 0; x < width; x++) {
+                end = Math.max(end, reaches[x]);
+                if (x < end)
+                    layers[output + x] = layer;
+            }
+        }
+    }
+}
 function processGrayLayers(src, p, target, owners, ownerId, bounds) {
-    const w = src.width, h = src.height, sd = src.data;
+    const w = src.width, h = src.height;
     const lumas = grayLumas(src, p.blurRadius);
     const { copper, mask, silk, composite } = target || { copper: makeImg(w, h), mask: makeImg(w, h), silk: makeImg(w, h), composite: makeImg(w, h) };
     const cd = copper.data, md = mask.data, sid = silk.data, pd = composite.data;
     const t1 = clamp(p.silkThreshold, 0, 255), t2 = clamp(p.maskThreshold, 0, 255);
     // 原页面用 parseInt 读取该滑块；这里保留其整数像素半径语义。
-    const radius = clamp(Math.trunc(p.thickRadius), 0, 12);
+    let radius = clamp(Math.trunc(p.thickRadius), 0, 12);
     const mid = grayPreviewColor(p.previewMaskId);
     const area = bounds || { x: 0, y: 0, endX: w, endY: h };
+    const areaWidth = area.endX - area.x;
+    let useThresholdScan = false;
+    if (radius >= 4 && areaWidth > 0 && area.endY > area.y) {
+        // A disk whose entire source area has one layer cannot change that layer.
+        if (!grayDiskHasMixedLayers(lumas, w, h, area, radius, t1, t2))
+            radius = 0;
+        else
+            useThresholdScan = !owners || grayRegionNeedsThresholdScan(lumas, w, area, radius, t1, owners, ownerId);
+    }
+    const halfWidths = radius > 0 ? Array.from({ length: radius + 1 }, (_, dy) => Math.floor(Math.sqrt(radius * radius - dy * dy))) : [];
+    let thickened;
+    if (useThresholdScan) {
+        thickened = new Uint8Array(areaWidth * (area.endY - area.y));
+        // Luma minima and thresholding commute. Mark the mask first so silk takes precedence.
+        if (t2 > t1)
+            markGrayDiskThreshold(lumas, w, h, area, halfWidths, t2, 1, thickened);
+        markGrayDiskThreshold(lumas, w, h, area, halfWidths, t1, 2, thickened);
+    }
     for (let y = area.y; y < area.endY; y++)
         for (let x = area.x; x < area.endX; x++) {
             const px = y * w + x, i = px * 4;
@@ -1794,25 +1712,22 @@ function processGrayLayers(src, p, target, owners, ownerId, bounds) {
                 }
             }
             let luma = lumas[px];
-            if (radius > 0 && luma >= t1) {
-                let minLuma = luma;
-                for (let dy = -radius; dy <= radius; dy++)
-                    for (let dx = -radius; dx <= radius; dx++) {
-                        if (dx * dx + dy * dy > radius * radius)
-                            continue;
-                        const nx = x + dx, ny = y + dy;
-                        if (nx >= 0 && nx < w && ny >= 0 && ny < h)
-                            minLuma = Math.min(minLuma, lumas[ny * w + nx]);
-                    }
-                luma = minLuma;
+            if (!thickened && radius > 0 && luma >= t1) {
+                for (let ny = Math.max(0, y - radius); ny < Math.min(h, y + radius + 1) && luma >= t1; ny++) {
+                    const extent = halfWidths[Math.abs(ny - y)], row = ny * w;
+                    const end = Math.min(w, x + extent + 1);
+                    for (let nx = Math.max(0, x - extent); nx < end; nx++)
+                        luma = Math.min(luma, lumas[row + nx]);
+                }
             }
-            if (luma < t1) {
+            const layer = thickened ? thickened[(y - area.y) * areaWidth + x - area.x] : luma < t1 ? 2 : luma < t2 ? 1 : 0;
+            if (layer === 2) {
                 sid[i] = sid[i + 1] = sid[i + 2] = 255;
                 sid[i + 3] = 255;
                 pd[i] = pd[i + 1] = pd[i + 2] = 0;
                 pd[i + 3] = 255;
             }
-            else if (luma < t2) {
+            else if (layer === 1) {
                 md[i] = md[i + 1] = md[i + 2] = 255;
                 md[i + 3] = 255;
                 pd[i] = mid.r;
@@ -1965,6 +1880,11 @@ function prcRequestNextRefinement(g) {
 /* ---------------- 渲染管线（等价 renderAtSize） ---------------- */
 const imageProcessor = new ImageProcessor();
 const edgeSharpener = new EdgeSharpener();
+function resetRenderCaches() {
+    imageProcessor.reset();
+    edgeSharpener.reset();
+    Object.assign(grayLumaCache, { source: null, base: null, radius: 0, blurred: null });
+}
 function renderOriginForSize(tw, th) {
     if (tw === state.origin.width && th === state.origin.height)
         return state.origin;
@@ -2045,7 +1965,7 @@ function renderLightsOnComposite(composite, copper, bottom, strips, intensity) {
             for (let x = minX; x <= maxX; x++) {
                 const pixel = (y * w + x) * 4;
                 // 与安装版一致：敷铜或背透层的非开窗区域均阻挡灯光。
-                if (copperData[pixel] > 128 || bottomData[pixel] < 128)
+                if (copperData[pixel] < 128 || bottomData[pixel] > 128)
                     continue;
                 const distance = pointToSegmentDistance(x, y, strip.start, strip.end);
                 if (distance >= radius)
@@ -2151,10 +2071,10 @@ function renderAtSize(tw, th, generation, authoritative) {
         }
         for (const { params, ids } of groups.values()) {
             const edgeMask = edgeSharpener.buildEdgeMaskForImage(renderOrigin, edgeMode, params.edgeMin, params.edgeMax, state.prefilter.enabled, state.prefilter.kernel, state.prefilter.sigma);
-            applyRegionEdges({ copper: copper, mask: mask, silk: silk, composite: composite }, edgeMask, context?.owners, ids, useMetalEdge, metalEdgeColor, maskColorName);
+            applyRegionEdges({ copper, mask, silk, composite }, edgeMask, context?.owners, ids, useMetalEdge, metalEdgeColor, maskColorName);
         }
     }
-    const layers = generateLayers(copper, mask, silk, bottom);
+    const layers = { Top_Copper: copper, Top_Mask: mask, Top_Silk: silk, Bottom_Mask: bottom };
     if (masterState.light && state.light.showOverlay && state.light.strips.length) {
         // 灯光只叠加到合成预览；生产层保持干净，导出结果不受布灯影响。
         composite = cloneImg(composite);
@@ -2191,13 +2111,8 @@ function transitionSegmentedSelection(buttons, nextButton) {
 }
 function setProcessingMode(mode, shouldRender) {
     cancelRegionGesture();
-    if (state.processingMode !== mode) {
-        imageProcessor.cachedSource = null;
-        imageProcessor.cachedParams = null;
-        imageProcessor.cached = null;
-        Object.assign(grayLumaCache, { source: null, base: null, radius: 0, blurred: null });
-        edgeSharpener.reset();
-    }
+    if (state.processingMode !== mode)
+        resetRenderCaches();
     state.processingMode = mode === 'gray' ? 'gray' : 'color';
     const isGray = state.processingMode === 'gray';
     if (isGray)
@@ -2407,7 +2322,7 @@ function renderAllPreviews() {
             renderPreviewCanvas(st, c, view, k === 'composite');
     }
     if (state.viewMode === 'quad') {
-        for (const k in quadPreviewCanvases) {
+        for (const k of Object.keys(quadPreviewCanvases)) {
             const c = el(quadPreviewCanvases[k]);
             const previewKey = quadPreviewKey(k);
             if (c.width > 0 && c.height > 0 && c.clientWidth > 0 && c.clientHeight > 0)
@@ -2451,13 +2366,19 @@ function schedulePreviewResize() {
 /* ---------------- 预览交互 ---------------- */
 function attachPreviewInteraction(key) {
     const st = previewStates[key];
-    const c = el(st.canvas);
+    attachPreviewCamera(el(st.canvas), () => st.img, () => state.viewMode === 'split' ? splitCamera : st);
+}
+function attachQuadPreviewInteraction(key) {
+    attachPreviewCamera(el(quadPreviewCanvases[key]), () => previewStates[quadPreviewKey(key)].img, () => quadCamera);
+}
+function attachPreviewCamera(c, getImage, getCamera) {
     let panning = false, lastX = 0, lastY = 0;
     c.addEventListener('wheel', function (e) {
         e.preventDefault();
-        if (!st.img)
+        const image = getImage();
+        if (!image)
             return;
-        const view = state.viewMode === 'split' ? splitCamera : st;
+        const view = getCamera();
         // 与 Windows 图片查看器一致：滚轮向上放大，向下缩小。
         const factor = Math.pow(1.12, -e.deltaY / 120);
         const oldZoom = view.zoom;
@@ -2466,16 +2387,16 @@ function attachPreviewInteraction(key) {
             return;
         const r = c.getBoundingClientRect();
         const cx = e.clientX - r.left, cy = e.clientY - r.top;
-        const oldRect = calcPreviewRect(c.width, c.height, st.img.width, st.img.height, oldZoom, view.pan);
+        const oldRect = calcPreviewRect(c.width, c.height, image.width, image.height, oldZoom, view.pan);
         view.zoom = newZoom;
         if (cx >= oldRect.x && cx <= oldRect.x + oldRect.w && cy >= oldRect.y && cy <= oldRect.y + oldRect.h) {
             const u = (cx - oldRect.x) / oldRect.w, v = (cy - oldRect.y) / oldRect.h;
-            const nr = calcPreviewRect(c.width, c.height, st.img.width, st.img.height, newZoom, view.pan);
+            const nr = calcPreviewRect(c.width, c.height, image.width, image.height, newZoom, view.pan);
             const mx = nr.x + u * nr.w, my = nr.y + v * nr.h;
             view.pan.x += cx - mx;
             view.pan.y += cy - my;
         }
-        clampPanForImage(view, st.img, c.width, c.height);
+        clampPanForImage(view, image, c.width, c.height);
         syncPreviewImageMeta();
         schedulePreviewRender();
     }, { passive: false });
@@ -2494,63 +2415,10 @@ function attachPreviewInteraction(key) {
         const dx = e.clientX - lastX, dy = e.clientY - lastY;
         lastX = e.clientX;
         lastY = e.clientY;
-        const view = state.viewMode === 'split' ? splitCamera : st;
+        const view = getCamera();
         view.pan.x += dx;
         view.pan.y += dy;
-        clampPanForImage(view, st.img, c.width, c.height);
-        schedulePreviewRender();
-    });
-    window.addEventListener('pointerup', function (e) {
-        if (panning) {
-            panning = false;
-            refreshRegionCursors();
-        }
-    });
-    c.addEventListener('contextmenu', function (e) { e.preventDefault(); });
-}
-function attachQuadPreviewInteraction(key) {
-    const c = el(quadPreviewCanvases[key]);
-    const getState = () => previewStates[quadPreviewKey(key)];
-    let panning = false, lastX = 0, lastY = 0;
-    c.addEventListener('wheel', function (e) {
-        e.preventDefault();
-        const st = getState();
-        if (!st.img)
-            return;
-        const oldZoom = quadCamera.zoom, newZoom = clamp(oldZoom * Math.pow(1.12, -e.deltaY / 120), 0.2, 8.0);
-        if (Math.abs(newZoom - oldZoom) < 1e-6)
-            return;
-        const r = c.getBoundingClientRect(), cx = e.clientX - r.left, cy = e.clientY - r.top;
-        const oldRect = calcPreviewRect(c.width, c.height, st.img.width, st.img.height, oldZoom, quadCamera.pan);
-        quadCamera.zoom = newZoom;
-        if (cx >= oldRect.x && cx <= oldRect.x + oldRect.w && cy >= oldRect.y && cy <= oldRect.y + oldRect.h) {
-            const u = (cx - oldRect.x) / oldRect.w, v = (cy - oldRect.y) / oldRect.h;
-            const nextRect = calcPreviewRect(c.width, c.height, st.img.width, st.img.height, newZoom, quadCamera.pan);
-            quadCamera.pan.x += cx - (nextRect.x + u * nextRect.w);
-            quadCamera.pan.y += cy - (nextRect.y + v * nextRect.h);
-        }
-        clampPanForImage(quadCamera, st.img, c.width, c.height);
-        syncPreviewImageMeta();
-        schedulePreviewRender();
-    }, { passive: false });
-    c.addEventListener('pointerdown', function (e) {
-        if (e.button === 1 || e.button === 2) {
-            panning = true;
-            lastX = e.clientX;
-            lastY = e.clientY;
-            c.style.cursor = 'grabbing';
-            e.preventDefault();
-        }
-    });
-    window.addEventListener('pointermove', function (e) {
-        if (!panning)
-            return;
-        const st = getState();
-        quadCamera.pan.x += e.clientX - lastX;
-        quadCamera.pan.y += e.clientY - lastY;
-        lastX = e.clientX;
-        lastY = e.clientY;
-        clampPanForImage(quadCamera, st.img, c.width, c.height);
+        clampPanForImage(view, getImage(), c.width, c.height);
         schedulePreviewRender();
     });
     window.addEventListener('pointerup', function () {
@@ -2669,10 +2537,10 @@ function applyRegionEdges(images, edgeMask, owners, ids, useMetal, metalColor, m
             continue;
         const i = px * 4;
         if (useMetal) {
-            cd[i] = cd[i + 1] = cd[i + 2] = 255;
+            cd[i] = cd[i + 1] = cd[i + 2] = 0;
             if (expose) {
-                sid[i] = sid[i + 1] = sid[i + 2] = 0;
-                md[i] = md[i + 1] = md[i + 2] = 255;
+                sid[i] = sid[i + 1] = sid[i + 2] = 255;
+                md[i] = md[i + 1] = md[i + 2] = 0;
                 pd[i] = metalColor.r;
                 pd[i + 1] = metalColor.g;
                 pd[i + 2] = metalColor.b;
@@ -2685,7 +2553,7 @@ function applyRegionEdges(images, edgeMask, owners, ids, useMetal, metalColor, m
             }
         }
         else {
-            sid[i] = sid[i + 1] = sid[i + 2] = 255;
+            sid[i] = sid[i + 1] = sid[i + 2] = 0;
             pd[i] = silkColor.r;
             pd[i + 1] = silkColor.g;
             pd[i + 2] = silkColor.b;
@@ -3801,7 +3669,9 @@ function initializeRegions() {
         }
     });
     const selectable = [...Object.entries(previewStates).filter(([key]) => key !== 'composite').map(([, st]) => ({ canvas: el(st.canvas), st, view: () => state.viewMode === 'split' ? splitCamera : st })),
-        ...Object.keys(quadPreviewCanvases).map(key => ({ canvas: el(quadPreviewCanvases[key]), st: previewStates[quadPreviewKey(key)], view: () => quadCamera }))];
+        ...Object.keys(quadPreviewCanvases).map(key => ({
+            canvas: el(quadPreviewCanvases[key]), st: previewStates[quadPreviewKey(key)], view: () => quadCamera
+        }))];
     for (const surface of selectable)
         attachRegionPointerSelection(surface.canvas, surface.st, surface.view);
     for (const surface of selectable)
@@ -4139,13 +4009,9 @@ function replaceProjectOrigin(imageData, sourceCanvas) {
         resetRegions();
     state.origin = imageData;
     state.originCanvas = sourceCanvas;
-    Object.assign(grayLumaCache, { source: null, base: null, radius: 0, blurred: null });
     state.fullResGeneration = -1;
     state._roCache = null;
-    imageProcessor.cachedSource = null;
-    imageProcessor.cachedParams = null;
-    imageProcessor.cached = null;
-    edgeSharpener.reset();
+    resetRenderCaches();
     syncPreviewImageMeta();
     updateProcess();
 }
@@ -4779,10 +4645,7 @@ function importDecodedImage(img, rect, fileSize = null) {
             resetRegions();
             state.fullResGeneration = -1;
             state._roCache = null;
-            imageProcessor.cachedSource = null;
-            imageProcessor.cachedParams = null;
-            imageProcessor.cached = null;
-            edgeSharpener.reset();
+            resetRenderCaches();
             state.light.strips = [];
             state.light.pendingStart = null;
             setExportControlsEnabled(true);
@@ -4822,7 +4685,6 @@ function loadImageFile(file) {
     img.src = url;
 }
 /* ---------------- 导出 ---------------- */
-function blobToPng(blob) { return blob; }
 function addEdaImportProtectionMarkers(data, w, h) {
     if (w <= 0 || h <= 0)
         return;
@@ -4922,26 +4784,26 @@ function getExportSettings() {
         return;
     if (state.fullResGeneration !== prc.generation)
         updateProcess();
+    if (!state.layers)
+        return;
     const finishType = el('#selectFinish').value;
     const finishName = finishType === 'enig' ? 'ENIG' : (finishType === 'osp' ? 'OSP' : 'HASL');
     return {
+        layers: state.layers,
         finishName,
         grayscale: state.processingMode === 'gray',
+        edaImportProtection: exportCompatibility.edaImportProtection,
         grayNames: { Top_Copper: 'Top_Copper_Transparent.png', Top_Mask: 'SolderMask_Transparent.png', Top_Silk: 'Silkscreen_Transparent.png' }
     };
 }
 async function downloadLayerExport(key, settings) {
-    if (!state.layers || !state.layers[key])
+    const layer = settings.layers[key];
+    if (!layer)
         return false;
-    const blob = await layerToPngBlob(state.layers[key], !settings.grayscale, exportCompatibility.edaImportProtection);
-    downloadBlob(blob, settings.grayscale ? settings.grayNames[key] : key + '_' + settings.finishName + '_Inverted.png');
-    return true;
-}
-async function downloadLedReferenceExport() {
-    const blob = await ledReferenceToPngBlob(state.origin.width, state.origin.height, state.light.strips);
+    const blob = await layerToPngBlob(layer, !settings.grayscale, settings.edaImportProtection);
     if (!blob)
         return false;
-    downloadBlob(blob, 'LED_Placement_Reference.png');
+    downloadBlob(blob, settings.grayscale ? settings.grayNames[key] : key + '_' + settings.finishName + '_Inverted.png');
     return true;
 }
 async function exportLayers() {
@@ -4951,14 +4813,25 @@ async function exportLayers() {
     const keys = settings.grayscale
         ? ['Top_Copper', 'Top_Mask', 'Top_Silk']
         : ['Top_Copper', 'Top_Mask', 'Top_Silk', 'Bottom_Mask'];
+    // 批量下载期间仍可编辑，整个批次使用点击导出时的图层和灯条。
+    const { width, height } = settings.layers.Top_Copper;
+    const strips = settings.grayscale ? [] : state.light.strips.slice();
     closeModal();
     toast(t('exporting'));
+    let count = 0;
     for (const k of keys) {
-        await downloadLayerExport(k, settings);
+        if (await downloadLayerExport(k, settings))
+            count++;
         await sleep(120);
     }
-    const referenceExported = !settings.grayscale && await downloadLedReferenceExport();
-    toast(t('exportSuccess', { count: keys.length + (referenceExported ? 1 : 0) }));
+    if (!settings.grayscale) {
+        const reference = await ledReferenceToPngBlob(width, height, strips);
+        if (reference) {
+            downloadBlob(reference, 'LED_Placement_Reference.png');
+            count++;
+        }
+    }
+    toast(t('exportSuccess', { count }));
 }
 async function exportSelectedLayer() {
     const settings = getExportSettings(), key = el('#selectExportLayer').value;
@@ -5373,10 +5246,7 @@ function applyImportedProject(project) {
     state.imageFileSize = project.image.fileSize ?? null;
     state.fullResGeneration = -1;
     state._roCache = null;
-    imageProcessor.cachedSource = null;
-    imageProcessor.cachedParams = null;
-    imageProcessor.cached = null;
-    edgeSharpener.reset();
+    resetRenderCaches();
     resetRegions();
     regionState.items = regions;
     regionState.nextId = regions.reduce((max, item) => Math.max(max, item.id + 1), 1);
